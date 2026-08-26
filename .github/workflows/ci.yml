@@ -1,0 +1,151 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push supersedes an in-flight run on the same branch.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      # MySQL as a service container. `--transaction-isolation=READ-COMMITTED`
+      # matches the setting the project requires locally; running CI on
+      # REPEATABLE READ would hide gap-lock differences until production.
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci_root_pw
+          MYSQL_DATABASE: inventory_test
+          MYSQL_USER: inv
+          MYSQL_PASSWORD: inv_dev_pw
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -pci_root_pw"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+          --character-set-server=utf8mb4
+          --collation-server=utf8mb4_0900_ai_ci
+          --transaction-isolation=READ-COMMITTED
+
+    env:
+      DATABASE_URL: mysql://inv:inv_dev_pw@127.0.0.1:3306/inventory_test
+      TEST_DATABASE_URL: mysql://inv:inv_dev_pw@127.0.0.1:3306/inventory_test
+      JWT_ACCESS_SECRET: ci_only_access_secret_value
+      JWT_REFRESH_SECRET: ci_only_refresh_secret_value
+      COOKIE_SECRET: ci_only_cookie_secret_value
+      NODE_ENV: test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Wait for MySQL
+        run: |
+          for i in $(seq 1 30); do
+            if mysqladmin ping -h 127.0.0.1 -u inv -pinv_dev_pw --silent; then
+              echo "MySQL is up"; exit 0
+            fi
+            sleep 2
+          done
+          echo "MySQL never became ready"; exit 1
+
+      - name: Confirm the server settings the project depends on
+        run: |
+          mysql -h 127.0.0.1 -u inv -pinv_dev_pw -e \
+            "SELECT @@transaction_isolation, @@character_set_server;"
+
+      - name: Apply migrations
+        run: pnpm db:migrate
+
+      - run: pnpm typecheck
+
+      # Single-fork by config: every worker shares one database.
+      - run: pnpm test
+
+      - run: pnpm build
+
+  e2e:
+    runs-on: ubuntu-latest
+    needs: test
+
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci_root_pw
+          MYSQL_DATABASE: inventory
+          MYSQL_USER: inv
+          MYSQL_PASSWORD: inv_dev_pw
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -pci_root_pw"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+          --transaction-isolation=READ-COMMITTED
+
+    env:
+      DATABASE_URL: mysql://inv:inv_dev_pw@127.0.0.1:3306/inventory
+      TEST_DATABASE_URL: mysql://inv:inv_dev_pw@127.0.0.1:3306/inventory
+      JWT_ACCESS_SECRET: ci_only_access_secret_value
+      JWT_REFRESH_SECRET: ci_only_refresh_secret_value
+      COOKIE_SECRET: ci_only_cookie_secret_value
+      SEED_ADMIN_EMAIL: admin@example.com
+      SEED_ADMIN_PASSWORD: ChangeMe_Admin_2026!
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Wait for MySQL
+        run: |
+          for i in $(seq 1 30); do
+            mysqladmin ping -h 127.0.0.1 -u inv -pinv_dev_pw --silent && exit 0
+            sleep 2
+          done
+          exit 1
+
+      - run: pnpm db:migrate
+      - run: pnpm db:seed
+      - run: pnpm db:seed:demo
+
+      - run: pnpm --filter web exec playwright install --with-deps chromium
+
+      - run: pnpm e2e
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: apps/web/playwright-report/
+          retention-days: 7

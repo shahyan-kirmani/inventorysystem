@@ -1,0 +1,24 @@
+node_modules/
+dist/
+build/
+.env
+.env.local
+*.log
+.DS_Store
+coverage/
+.turbo/
+.vite/
+
+# Build output
+apps/api/dist/
+apps/web/dist/
+
+# Database dumps — these contain real data, never commit them
+backups/
+*.sql.gz
+!db/*.sql
+
+# Playwright
+apps/web/playwright-report/
+apps/web/test-results/
+apps/web/blob-report/
